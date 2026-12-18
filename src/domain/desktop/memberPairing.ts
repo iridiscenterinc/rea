@@ -204,7 +204,11 @@ interface Pairing {
 }
 
 const renameKeys = (
-  sides: { readonly newer: Pairing; readonly older: Pairing },
+  sides: {
+    readonly newer: Pairing;
+    readonly older: Pairing;
+    readonly numberedOnBothSides: (tag: string, key: string) => boolean;
+  },
   candidates: Candidates,
   id: string,
   { key, after, before }: NonNullable<ReturnType<typeof renamedAttribute>>,
@@ -214,8 +218,7 @@ const renameKeys = (
     ?.key;
   if (
     paired === undefined ||
-    !numberedInOrder(newer.members, candidates.name, paired) ||
-    !numberedInOrder(older.members, candidates.name, paired)
+    !sides.numberedOnBothSides(candidates.name, paired)
   )
     return undefined;
   const spelled = (side: Pairing, value: JsonValue | undefined) => {
@@ -232,6 +235,27 @@ const renameKeys = (
 };
 
 const pairRenamed = (newer: Pairing, older: Pairing) => {
+  let orderByTag: Map<string, Map<string, boolean>> | undefined;
+  const sides = {
+    newer,
+    older,
+    numberedOnBothSides: (tag: string, key: string): boolean => {
+      orderByTag ??= new Map();
+      let byKey = orderByTag.get(tag);
+      if (byKey === undefined) {
+        byKey = new Map();
+        orderByTag.set(tag, byKey);
+      }
+      let ordered = byKey.get(key);
+      if (ordered === undefined) {
+        ordered =
+          numberedInOrder(newer.members, tag, key) &&
+          numberedInOrder(older.members, tag, key);
+        byKey.set(key, ordered);
+      }
+      return ordered;
+    },
+  };
   const unpaired = new Map<string, number>();
   placesOf(older.members).forEach((place, index) => {
     if (place !== undefined && older.partners[index] === undefined)
@@ -263,7 +287,7 @@ const pairRenamed = (newer: Pairing, older: Pairing) => {
     );
     if (at < 0) return;
     const keys = renameKeys(
-      { newer, older },
+      sides,
       candidates,
       candidates.ids[at] ?? "",
       attribute,
@@ -406,14 +430,56 @@ const pairElements = (
   };
 };
 
+type PairedPair = { readonly newer: PairedSide; readonly older: PairedSide };
+type PairingMemo = WeakMap<object, WeakMap<object, Map<string, PairedPair>>>;
+
+let activePairings: PairingMemo | undefined;
+
+export const withPairingCache = <T>(callback: () => T): T => {
+  const previous = activePairings;
+  activePairings = new WeakMap();
+  try {
+    return callback();
+  } finally {
+    activePairings = previous;
+  }
+};
+
+const placeKey = (place: ListPlace | undefined): string =>
+  place === undefined ? "" : JSON.stringify([place.root, place.owner ?? null]);
+
 export const pairMembers = (
   newer: readonly JsonValue[],
   older: readonly JsonValue[],
   place: ListPlace | undefined,
   format: string | null | undefined,
-): { readonly newer: PairedSide; readonly older: PairedSide } =>
-  (format === "xml" ? undefined : pairRecordsById(newer, older)) ??
-  pairElements(newer, older, place, format !== "xml");
+): PairedPair => {
+  const cache = activePairings;
+  if (cache === undefined)
+    return (
+      (format === "xml" ? undefined : pairRecordsById(newer, older)) ??
+      pairElements(newer, older, place, format !== "xml")
+    );
+  let byOlder = cache.get(newer);
+  if (byOlder === undefined) {
+    byOlder = new WeakMap();
+    cache.set(newer, byOlder);
+  }
+  let byKey = byOlder.get(older);
+  if (byKey === undefined) {
+    byKey = new Map();
+    byOlder.set(older, byKey);
+  }
+  const key = `${String(format)}\u0000${placeKey(place)}`;
+  let paired = byKey.get(key);
+  if (paired === undefined) {
+    paired =
+      (format === "xml" ? undefined : pairRecordsById(newer, older)) ??
+      pairElements(newer, older, place, format !== "xml");
+    byKey.set(key, paired);
+  }
+  return paired;
+};
 
 type SeedPartners = readonly (number | undefined)[];
 type SeedPairings = WeakMap<object, WeakMap<object, Map<string, SeedPartners>>>;
