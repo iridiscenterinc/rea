@@ -158,6 +158,7 @@ absolute block still needs its declared block numbers.
 | Not-main-flash blocks (`0x1`)                                 | Excluded from regions; their count and payload byte count are reported; coverage is unaffected |
 | File-container blocks (`0x1000`)                              | Excluded from regions; their files are not reconstructed, so coverage is unknown               |
 | MD5 (`0x4000`) and extension-tag (`0x8000`) blocks            | Counted and reported as a limitation; neither is decoded or verified                           |
+| Nonzero bytes after the payload of an ordinary block (below)  | Not examined; coverage is unknown and a limitation names the byte count and the first offset   |
 
 After recognition, REA excludes and reports individual blocks with invalid
 framing. Each block carries its own framing and address, so its neighbours
@@ -173,13 +174,27 @@ disagree on its place: the specification puts it in the last 24 bytes of the
 data area, while esptool v4.12.0 and v5.6.0 write it right after a shorter final
 payload, so those 24 bytes hold zeros or part of that structure.
 
+The specification pads the rest of the 476-byte data area with zeros.
+File-container blocks store their file name there, and MD5 and extension-tag
+blocks store their structures there. In every other block, not-main-flash
+blocks included, a nonzero byte after the payload is data that REA does not
+read.
+
 ## DfuSe regions and metadata
 
-Each element is one entry at its own file range, named
+Each nonempty element is one entry at its own file range, named
 `target-<t>/element-<e>-0x<start>-0x<end>.bin` with zero-based target and
 element indexes, for example `target-0/element-0-0x08000000-0x0800ffff.bin`.
 Elements are never merged. Each occurrence's `source_location` is the byte range
 of the element data in the file.
+
+Empty elements retain their positions in the numbering. For example,
+if target 0 starts with an empty element followed by two bytes at address
+`0x10`, inspection and extraction both use
+`target-0/element-1-0x00000010-0x00000011.bin`. The root reports
+`element_count: 2` and `empty_element_count: 1`. Coverage can be
+`complete` with just that one file, or even with no files when every
+element is empty.
 
 Element `format_metadata` (`dfuse-element`) records `target_index`,
 `alternate_setting`, `target_name`, `element_index`, `start_address`,
