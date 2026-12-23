@@ -26,6 +26,7 @@ export class Avm2Locals {
   constructor(
     readonly source: ScriptExpressions,
     readonly limits: LocalLimits,
+    readonly activationFrame?: number,
   ) {
     const parameters = limits.parameterNames ?? [];
     if (parameters.length >= limits.locals)
@@ -54,15 +55,16 @@ export class Avm2Locals {
       this.#inlineWrites.clear();
   }
 
-  lexical(text: string) {
+  lexical(text: string, offset = this.source.offset) {
     const root = text.split(".", 1)[0]!;
-    if (this.#bindings.has(root))
-      throw new ScriptStop("unsupported", this.source.offset);
+    if (this.#bindings.has(root)) throw new ScriptStop("unsupported", offset);
     this.#references.add(root);
     return text;
   }
 
   #lookup(index: number) {
+    if (index === this.activationFrame)
+      throw new ScriptStop("unsupported", this.source.offset);
     if (index >= this.limits.locals)
       throw new ScriptStop("malformed", this.source.offset);
     return this.#names.get(index);
@@ -157,14 +159,16 @@ export class Avm2Locals {
     if (index === undefined || !source.stack.length)
       return source.emit(statement);
     const pending = source.stack.splice(0);
-    if (pending.length % 2 === 0 || this.#register(input, "read") !== index)
+    if (this.#register(input, "read") !== index)
       throw new ScriptStop("unsupported", source.offset);
     source.emit(statement);
     for (const item of pending) source.stack.push(item);
     source.push(this.read(index), "local");
-    const next = input.reader.bytes[input.offset];
-    if (pending[0]!.literal !== undefined && (next === 0x55 || next === 0x2c))
-      return;
+    if (pending[0]!.literal !== undefined) {
+      if (pending.length % 2 === 0) return readIndex();
+      const next = input.reader.bytes[input.offset];
+      if (next === 0x55 || next === 0x2c) return;
+    }
     if (pending.length !== 1)
       throw new ScriptStop("unsupported", source.offset);
     readIndex();
@@ -184,7 +188,11 @@ export class Avm2Locals {
     }
   }
 
-  duplicateForStore(input: AbcCursor, writeProperty: () => void) {
+  duplicateForStore(
+    input: AbcCursor,
+    writeProperty: () => void,
+    conditional: boolean,
+  ) {
     const source = this.source;
     const value = source.pop();
     const prefix = source.stack;
@@ -194,7 +202,7 @@ export class Avm2Locals {
     const retainsValue =
       (storeTarget?.scope !== undefined || storeTarget?.known === "local") &&
       ((prefix.length === 2 && !prefix[0]!.scope && !prefix[0]!.namespace) ||
-        (prefix.length % 2 === 0 && prefix[0]?.literal !== undefined));
+        prefix[0]?.literal !== undefined);
     if (
       !retainsValue &&
       (prefix.length > 2 ||
@@ -204,10 +212,21 @@ export class Avm2Locals {
     const convert = input.reader.bytes[input.offset] === 0x73;
     if (convert) input.byte();
     const index = this.#register(input, "write");
-    if (this.#lookup(index) !== undefined)
-      throw new ScriptStop("unsupported", source.offset);
+    const existing = this.#lookup(index);
     const bytes = input.reader.bytes;
     const next = bytes[input.offset];
+    if (conditional || existing !== undefined) {
+      if (
+        existing === undefined ||
+        index <= (this.limits.parameterNames?.length ?? 0) ||
+        index === this.limits.caught?.index ||
+        !scoped ||
+        prefix.length !== 1 ||
+        convert ||
+        (next !== 0x61 && next !== 0x68)
+      )
+        throw new ScriptStop("unsupported", source.offset);
+    }
     const store =
       next === 0xc0 || next === 0xc1 ? bytes[input.offset + 1] : next;
     if (prefix.length ? store !== 0x61 && store !== 0x68 : next !== 0x48)
@@ -248,7 +267,7 @@ export class Avm2Locals {
       this.#declare(saved, value.text);
       source.push(`int(${saved})`);
     } else source.stack.push(value);
-    this.assign(index, false);
+    this.assign(index, conditional);
     if (chained) {
       source.stack.push(held.pop()!);
       source.push(this.read(index), "local");

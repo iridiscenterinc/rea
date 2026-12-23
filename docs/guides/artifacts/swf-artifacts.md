@@ -111,6 +111,28 @@ An interface declaration can supply a signature without a body. If the
 query returns nothing, check the block's `status` and the names in
 `classes` before assuming the method is absent.
 
+A complete inventory can still contain methods without inferred source.
+To find these bodies in decoded ABC blocks, keep the extraction ID and
+the byte range together.
+
+```sh
+rea inspect-artifact ./movie.swf --detail complete --json | jq '
+  .normalized_result.substeps[].evidence
+  | select(.operation == "inventory_artifact")
+  | .normalized_result.occurrences[] as $row
+  | $row.format_metadata.abc
+  | select(.status == "decoded")
+  | .methods[]
+  | select(.reconstruction.status != "inferred")
+  | {path: $row.logical_path, occurrence_id: $row.occurrence_id,
+     method_index, code_offset, code_bytes, reconstruction}'
+```
+
+Use `code_offset` and `code_bytes` in the extracted ABC file.
+The offset in `reconstruction` is relative to the start of that method’s
+code. An interface method without a body has no byte range and does
+not appear in this query.
+
 ### Extract ActionScript
 
 Select an occurrence with `format_metadata.kind` equal to `swf-script` and use
@@ -258,10 +280,15 @@ registers and name collisions. It also stops when name-based access to a
 register-only parameter could change which binding a reference uses.
 
 SWF 7 and later can include a terminal `throw` and protected blocks.
-For a `try` with a named `catch` or a `finally`, the reader uses each
-declared byte length to locate the next block. A catch that writes to a
-register, an escaping jump or a constant pool change in a protected block
-prevents reconstruction.
+For a `try` with a `catch` or a `finally`, the reader uses each declared
+byte length to locate the next block. A handler can name its catch variable
+or use a free register inside `DefineFunction2`. For example, a handler
+that receives the exception in register 2 can appear as
+`catch (caught2) { trace(caught2); }`. The binding is visible only inside
+that catch. REA requires a nonzero register below the declared register
+count. A conflict with a parameter or saved value, a read of the exception
+in `finally`, an escaping jump or a constant pool change in a protected
+block prevents reconstruction.
 
 Blocks must have balanced operand stacks and consistent constant pools.
 The reader stops after 32 nested blocks with `limited`. Unsupported jumps,
@@ -299,6 +326,10 @@ produce a declaration such as
 `final class Catalog extends Base implements NumericLabels`. The reader
 checks the export, the class record and the entire instruction sequence.
 Look up the class in `classes` for its members and their method indexes.
+A compiler can install functions on the class before exporting it. A line
+such as `static var trace:Function = AVM2.newfunction(12);` inside the
+declaration identifies a public slot and its initial function. Follow
+method 12 to read that body. The script may replace the function later.
 When a class export continues with a lexical lookup, the listing can also
 show assignments, calls and function references in order. For example,
 `(Settings).label = "welcome";` after the declaration gives you a value
@@ -317,6 +348,15 @@ value unresolved, for example when the index is zero or refers to a
 namespace. Slots and constants with explicit values use the same field.
 A slot with no recorded value omits it. Check the initializer for later
 assignments. Older results can omit defaults.
+
+When `argument_array` is present, the method reserves one register after
+the declared parameters. With `"arguments"`, the listing uses
+`arguments` for the array of all supplied arguments. With `"rest"`, it
+uses `rest` for the extra arguments only. For example, a method with
+one declared parameter can read `(rest)[0]` for the next argument.
+The array does not add an entry to `parameters`. These names come from
+the reader. A collision with a parameter name prevents reconstruction.
+Older results can omit `argument_array`.
 
 Inferred source labels unnamed parameters `arg1`, `arg2` and
 so on. The first unconditional write to a local creates a name based on
@@ -353,6 +393,11 @@ once. A temporary holds the original value when the copy needs an integer
 conversion. The write can then use the original value and the method can
 return the converted copy. This pattern requires a direct return or store
 and a receiver and key that can stay on the stack without repeating work.
+A conditional field assignment such as `if (empty) return value = load();`
+can also reuse a local declared before the branch. The listing keeps the
+lookup, call and write inside the condition. It will not introduce a new
+local for the copy on only one path or overwrite a parameter.
+
 When the target comes from a scope lookup, the listing saves it before
 evaluating the right side. In `AVM2.findproperty(1)` and `AVM2.findpropstrict(1)`,
 the number is the original ABC multiname index. For a chain such as
@@ -364,7 +409,10 @@ Object literals can also use the stored value. In
 `{ item: load(), key: pos++ }`, a temporary holds the result of `load()`
 before the lookup and update of `pos`. The `key` field gets the old value.
 The reader requires literal field names and a reload of the saved register
-after the write. Dynamic and duplicate names stay unsupported.
+after the write. For `{ key: pos, item: load()[pos++] }`, the listing
+saves the key and the result of `load()` before incrementing `pos`.
+The indexed read uses the saved position. Dynamic and duplicate field
+names stay unsupported.
 
 `reconstruction` describes that body alone. The reader
 can infer calls, property reads and writes, literal values, arithmetic,
@@ -388,6 +436,14 @@ For a call through a function value, `AVM2.call(fn, receiver, value)`
 preserves the receiver and argument order. `AVM2.global` denotes the global
 scope. `AVM2.newfunction(11)` creates a closure over the current scope.
 Look up method index 11 in the same ABC block to read its body.
+
+A method that returns a closure can copy parameters into slots in its
+activation object. For example, `var amount = arg1;` before
+`return AVM2.newfunction(6);` means that the new function can read
+`amount`. The slot IDs determine which names receive the values. The
+listing preserves the order of the writes, even if the declaration order
+differs. REA requires a direct copy to each slot, a unique public name and
+a compatible declared type. It leaves more complex captures opaque.
 
 The listing also shows numeric and Boolean conversions, unary operators
 and type checks. A named reference such as `String` or `model.Item` can
@@ -458,6 +514,13 @@ The other path appears after the guard. The reader can skip an unreachable
 jump ending that arm when it leads to the end of an enclosing arm, a final
 void return or the method end. A jump can also reach the enclosing arm's
 own exit jump when that jump follows another return or throw.
+
+In a chain of top-level guards, several exits can point to the same
+default expression. The reader accepts that destination only when it
+matches the end of a later guard that returns or throws. A final jump
+with zero displacement must confirm that same boundary. Conflicting
+targets or a jump into a guard leave the method opaque.
+
 A single `returnvoid` immediately after the method's final `returnvalue`
 or `throw` adds no statement to the listing.
 A property deletion such as `return delete (items)[key];` keeps its
@@ -484,15 +547,57 @@ handler must refer to that same type when they prepare and store the
 caught value. The reader keeps the package name where present. If a
 handler overwrites a typed catch register, the new value may have a
 different type. The reader leaves that handler opaque. A hidden
-type name, a named exception slot, a shared tail or multiple handlers
-can prevent reconstruction.
+type name, a named exception slot or multiple handlers can prevent
+reconstruction.
 
-If the activation initializes other registers before the protected range,
-both paths can refer to those locals. For example, `var local4 = null;`
+If the protected range falls through, the jump over the handler identifies
+where the paths meet. Instructions between the catch register assignment
+and that destination belong to the handler. The handler can be empty,
+update an initialized local, call a function, return early or rethrow.
+REA prints the shared statements once, outside the protected range. In this
+example, the return can run even if the call throws a matching error.
+
+```actionscript
+try {
+  void (AVM2.call(arg1, AVM2.global));
+} catch (caught3:Error) {}
+return 11;
+```
+
+A jump into the scope setup or the middle of an instruction prevents
+this reconstruction. The operand stack must be empty where the paths
+meet. The shared statements cannot read the catch binding.
+
+A protected return can also have a fallback after the handler. When the
+handler sets a variable and falls through, the listing shows the assignment
+inside the catch and the fallback after it. Only the error path reaches
+that fallback. A jump into the operand of a handler instruction prevents
+reconstruction.
+
+The handler's assignment identifies the catch register. Its matching null
+initializer can appear before, between or after other local initializers.
+The reader decodes these initializers before looking for a conditional
+return. A type or register number inside an initializer cannot introduce
+a branch. A missing or repeated catch initializer keeps the method opaque. Both
+paths can refer to the remaining locals in their original order. For example, `var local4 = null;`
 before `try` and `local4 = caught3;` inside `catch` name the same register.
 The reader accepts signed bytes, booleans, `NaN` and null initializers
-with a matching conversion. A path that needs a new function-scoped
-variable stays opaque because it could shadow a name on the other path.
+with a matching conversion. A local can also start with a public property
+read followed by a coercion, or an integer calculation on a known register
+and a signed byte. The calculation must use `add_i`, `subtract_i` or
+`multiply_i` followed by conversion to `int`. The listing keeps these
+expressions before `try` so a property read that throws stays outside
+the protected range. A path that needs a new function-scoped variable
+stays opaque because it could shadow a name on the other path.
+
+A condition can guard a single protected return, including inside a loop.
+The branch and the jump over the handler must lead to the same next
+instruction. If the catch-all handler only restores the scope and saves
+the exception, the listing shows both the catch binding and the original
+local. For example, `local3 = caught3;` keeps the value visible to code
+after the condition. When the condition is false, the local keeps its
+earlier value. Some compilers also push and discard a null value in
+the handler. The listing preserves that sequence as `void (null);`.
 
 A closure in the handler could capture the generated catch binding.
 With initialized locals, a closure on either path could capture one of
@@ -614,8 +719,10 @@ ZWS bodies also obey `artifact_limits.expanded_bytes`. The stream must use
 the entire compressed body and produce the declared number of bytes. Both
 known-size LZMA blocks and blocks with an end marker are supported.
 
-On a limit refusal, check `details.reader_limit` for the active parameter
-and effective value. For `movie_bytes` and compressed movies’ `expanded_bytes`,
+On a limit refusal, read `details.reader_limit` in CLI JSON or
+`error.details.reader_limit` in the MCP error text after parsing it as JSON.
+Both report the active parameter and effective value.
+For `movie_bytes` and compressed movies’ `expanded_bytes`,
 `required_value` gives the bytes needed at that boundary. For `tag_count`,
 `binary_data_count` and `symbol_bytes`, the reader stops before it knows
 the total and omits `required_value`. If `can_increase` is true, raise the

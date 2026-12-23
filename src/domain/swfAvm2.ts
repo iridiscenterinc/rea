@@ -1,11 +1,13 @@
+import { coerce, integerOperations, operationCall } from "./swfAvm2Values.js";
 import type { SwfScriptSource } from "./formatMetadata/swfMetadata.js";
-import { guardedReturn, type Region } from "./swfAvm2Catch.js";
+import { guardedBlock, type Region } from "./swfAvm2Catch.js";
 import type { Budget } from "./budget.js";
 import type { AbcPools } from "./swfAbc.js";
 import { Avm2Branches } from "./swfAvm2Branches.js";
 import { Avm2Locals, type LocalLimits } from "./swfAvm2Locals.js";
 import { classDeclaration, type ClassExport } from "./swfAbcDeclarations.js";
 import { AbcCursor } from "./swfAbcCursor.js";
+import { capturedFunction, type Captures } from "./swfAvm2Captures.js";
 import {
   inferScript,
   ScriptExpressions,
@@ -39,9 +41,7 @@ const binaryInstructions = new Map<number, string>([
   [0x1e, "nextname"],
   [0x1f, "hasnext"],
   [0x23, "nextvalue"],
-  [0xc5, "add_i"],
-  [0xc6, "subtract_i"],
-  [0xc7, "multiply_i"],
+  ...integerOperations,
 ]);
 
 const conversions = new Map<number, string>([
@@ -95,26 +95,10 @@ const collection = (
   return `[${list}]`;
 };
 
-const coerce = (
-  source: ScriptExpressions,
-  type: string,
-  lexical: (text: string) => string,
-) => {
-  const operand = source.pop();
-  if (type !== "String" && type !== "Object") {
-    source.push(`${lexical("AVM2")}.coerce(${operand.text}, ${lexical(type)})`);
-  } else if (operand.known === "null" || operand.known === "undefined") {
-    source.push("null", "null");
-  } else if (operand.known === "string") {
-    source.stack.push(operand);
-  } else {
-    const operation = type === "String" ? "coerce_s" : "coerce_o";
-    source.push(`${lexical("AVM2")}.${operation}(${operand.text})`);
-  }
-};
-
 interface MethodLimits extends LocalLimits {
   handler?: Region;
+  captures?: Captures;
+  onFallthrough?: () => void;
   scopeAccess?: () => void;
   catchClosure?: (method: number, offset: number) => void;
   maxStack: number;
@@ -132,15 +116,15 @@ export const inferAvm2 = (
 ): SwfScriptSource =>
   inferScript(body, budget, (reader) => {
     const input = new AbcCursor(reader);
-    const source = new ScriptExpressions(budget);
     const handler = limits.handler;
-    if (handler)
-      return guardedReturn(
+    const conditional =
+      handler &&
+      guardedBlock(
         input,
-        source,
+        new ScriptExpressions(budget),
         handler,
         limits,
-        (code, initialized, caught) =>
+        (code, initialized, caught, onFallthrough) =>
           inferAvm2(code, pools, budget, {
             maxStack: limits.maxStack,
             locals: limits.locals,
@@ -152,6 +136,7 @@ export const inferAvm2 = (
               : {}),
             parameterNames: limits.parameterNames ?? [],
             guarded: true,
+            ...(onFallthrough ? { onFallthrough } : {}),
             initialized,
             ...(caught !== undefined
               ? { caught: { index: caught, typed: handler.type !== undefined } }
@@ -163,13 +148,19 @@ export const inferAvm2 = (
             },
           }),
       );
-    const branches = new Avm2Branches(source);
-    let scopes = 0;
+    if (typeof conditional === "string") return conditional;
+    const source = new ScriptExpressions(budget);
+    const branches = new Avm2Branches(source, !!limits.onFallthrough);
+    let scopes = conditional ? 2 : 0;
     const fail = (status: "malformed" | "unsupported"): never => {
       throw new ScriptStop(status, source.offset);
     };
-    const locals = new Avm2Locals(source, limits);
+    const locals = new Avm2Locals(source, limits, conditional?.frame);
     const lexical = (text: string) => locals.lexical(text);
+    if (limits.captures) {
+      limits.scopeAccess?.();
+      return capturedFunction(input, locals, limits.captures, limits);
+    }
     const declaration =
       limits.classExport &&
       classDeclaration(input, source, limits.classExport, limits, lexical);
@@ -268,6 +259,7 @@ export const inferAvm2 = (
       branches.beforeInstruction();
       locals.beginInstruction();
       const op = input.byte();
+      if (conditional?.consume(op, branches, locals)) continue;
       if (
         declaration &&
         (op === 0x03 ||
@@ -292,7 +284,7 @@ export const inferAvm2 = (
       else if (operation) {
         const right = source.pop().text;
         const left = source.pop().text;
-        source.push(`${lexical("AVM2")}.${operation}(${left}, ${right})`);
+        source.push(operationCall(operation, left, right, lexical));
       } else if (prefix)
         source.push(
           `${prefix}(${source.pop().text})`,
@@ -357,8 +349,7 @@ export const inferAvm2 = (
               locals.duplicateReceiver();
               break;
             }
-            if (branches.active) return fail("unsupported");
-            locals.duplicateForStore(input, writeProperty);
+            locals.duplicateForStore(input, writeProperty, branches.active);
             break;
           case 0x32: {
             const object = input.uint();
@@ -380,7 +371,8 @@ export const inferAvm2 = (
             break;
           }
           case 0x30:
-            if (branches.active || limits.guarded) return fail("unsupported");
+            if (branches.active || limits.guarded || conditional)
+              return fail("unsupported");
             if (++scopes > limits.scopeLimit) return fail("malformed");
             if (source.pop().text !== "this") return fail("unsupported");
             break;
@@ -397,7 +389,11 @@ export const inferAvm2 = (
             if (limits.methodCount === undefined) return fail("unsupported");
             if (method >= limits.methodCount) return fail("malformed");
             limits.scopeAccess?.();
-            if (limits.caught !== undefined || limits.initialized?.size) {
+            if (
+              conditional ||
+              limits.caught !== undefined ||
+              limits.initialized?.size
+            ) {
               if (!limits.catchClosure) return fail("unsupported");
               limits.catchClosure(method, source.offset);
             }
@@ -434,6 +430,7 @@ export const inferAvm2 = (
             if (op === 0x03) source.emit(`throw ${source.pop().text};`);
             else if (op === 0x48) source.emit(`return ${source.pop().text};`);
             else if (branches.active) source.emit("return;");
+            else if (limits.onFallthrough) return fail("unsupported");
             if (branches.active) {
               if (branches.afterReturn(input)) return source.finish();
               break;
@@ -577,6 +574,14 @@ export const inferAvm2 = (
             return fail("unsupported");
         }
       if (source.stack.length > limits.maxStack) return fail("malformed");
+    }
+    if (limits.onFallthrough) {
+      source.offset = input.offset;
+      branches.beforeInstruction();
+      if (branches.active) return fail("unsupported");
+      const statements = source.finish();
+      limits.onFallthrough();
+      return statements;
     }
     throw new ScriptStop("malformed", input.offset);
   });
