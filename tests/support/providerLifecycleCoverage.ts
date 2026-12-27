@@ -487,6 +487,10 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
           "tests/boundary/providers/ghidra/ghidraClient.test.ts",
           "retains the identity refusal when cancellation arrives during final startup cleanup",
         ),
+        test(
+          "tests/boundary/mcp/ghidraReopen.test.ts",
+          "keeps reopen lazy after a caller cancels the first query during Ghidra startup",
+        ),
       ),
       cleanup: covered(
         test(
@@ -502,6 +506,10 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
         test(
           "tests/boundary/providers/ghidra/ghidraClient.test.ts",
           "redacts authentication after failed startup cleanup and retry",
+        ),
+        test(
+          "tests/boundary/mcp/ghidraReopen.test.ts",
+          "restores the current checkpoint on reopen after another session superseded the selected one",
         ),
       ),
     },
@@ -1920,7 +1928,7 @@ export const PROVIDER_LIFECYCLE_COVERAGE: Readonly<
     covered(
       test(
         "tests/boundary/mcp/vsixPackageMcp.test.ts",
-        "advertises inspect_vsix_package and reads package identity (%j)",
+        "advertises inspect_vsix_package and reads package identity",
       ),
     ),
     SHARED_INSPECTION_CANCEL,
