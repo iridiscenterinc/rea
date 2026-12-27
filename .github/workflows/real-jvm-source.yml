@@ -7,8 +7,10 @@ on:
       - native/windows/src/process.cc
       - scripts/lib/verifier-source-loader.mjs
       - scripts/verify-jvm.mjs
+      - scripts/rea.mjs
       - .github/actions/windows-cross-compiler/action.yml
       - scripts/lib/owned-mcp-stdio.mjs
+      - src/process/OwnedMcpStdioTransport.ts
       - scripts/lib/mcp-verifier-results.mjs
       - scripts/lib/verifier-run.mjs
       - scripts/lib/verify-commands.mjs

@@ -1,14 +1,21 @@
 import { readFile, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { cliTest } from "../../support/cli/cliFixture.js";
 import {
   connectLocalToolsMcp,
   lazyLocalToolsMcp,
 } from "../../fixtures/localToolsMcp.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { parseMcpEvidenceBundle } from "../../fixtures/mcpEvidenceBundle.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
+import { settledCause } from "../../support/lifecycleHarness.js";
+import { fileInspectionTest } from "../../support/mcp/fileInspection.js";
+import { observeToolCall } from "../../support/mcpToolCallObserver.js";
+import { AnalysisCancelledError } from "../../../src/domain/analysisErrorCore.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
+import * as recordedUrl from "../../../src/domain/recordedTransportUrl.js";
+import { ToolResultDelivery } from "../../../src/server/ToolResultDelivery.js";
 import {
   CARGO_MANIFEST_BUDGETS,
   CARGO_MANIFEST_FACT_BYTES,
@@ -136,6 +143,87 @@ registry-index = "https://example.test/index"
   },
 );
 
+fileInspectionTest(
+  "stops dependency inventory when the MCP caller cancels",
+  async ({ client }) => {
+    const root = await createTestTempDirectory("rea-cargo-inventory-cancel-");
+    const path = join(root, "Cargo.toml");
+    const registry = "https://example.invalid/cargo-cancel/";
+    const rows = Array.from(
+      { length: 768 },
+      (_, index) =>
+        `fixture${index} = { version = "1", registry-index = "${registry}${index}" }`,
+    );
+    const manifest = [
+      "[package]",
+      'name = "demo"',
+      "[dependencies]",
+      ...rows,
+    ].join("\n");
+    await writeFile(path, manifest);
+    const request = { name: "inspect_cargo_manifest", arguments: { path } };
+    const controller = new AbortController();
+    const reason = new Error("stop Cargo dependency inventory");
+    const serverSide = new Promise<never>(() => undefined);
+    const { parseRecordedTransportUrl } = recordedUrl;
+    let visited = 0;
+    const classify = vi
+      .spyOn(recordedUrl, "parseRecordedTransportUrl")
+      .mockImplementation((value) => {
+        if (value.startsWith(registry) && ++visited === 1)
+          queueMicrotask(() => controller.abort(reason));
+        return parseRecordedTransportUrl(value);
+      });
+    const delivery = vi.spyOn(
+      ToolResultDelivery.prototype,
+      "toPartialErrorToolResult",
+    );
+    const observed = observeToolCall(request.name, { kind: "none" });
+    try {
+      const cancelled = settledCause(
+        client.callTool(request, { signal: controller.signal }),
+      );
+      await observed.cancelled(serverSide, request.name);
+      expect(await cancelled).toMatchObject({
+        code: "REQUEST_TIMEOUT",
+        message: expect.stringContaining(reason.message),
+      });
+      await observed.settled(serverSide, request.name);
+      expect(observed.replies).toEqual([]);
+      expect(visited).toBeGreaterThan(0);
+      expect(visited).toBeLessThan(rows.length);
+      expect(delivery.mock.calls[0]?.[0]).toBeInstanceOf(
+        AnalysisCancelledError,
+      );
+      expect(delivery.mock.calls[0]?.[0].partialObservation).toMatchObject({
+        kind: "file-snapshot-hash",
+        path,
+        bytes: Buffer.byteLength(manifest),
+        sha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      });
+      const retained = parseMcpEvidenceBundle(
+        await client.callTool({ name: "get_evidence_bundle", arguments: {} }),
+      );
+      expect(retained.records.map(({ operation }) => operation)).not.toContain(
+        request.name,
+      );
+
+      const retried = await client.callTool(request);
+      expect(retried.isError, JSON.stringify(retried.content)).not.toBe(true);
+      expect(
+        parseEvidence(retried.structuredContent).normalized_result,
+      ).toMatchObject({
+        summary: { dependencies: rows.length, diagnostics: 0 },
+      });
+    } finally {
+      controller.abort();
+      observed.restore();
+      delivery.mockRestore();
+      classify.mockRestore();
+    }
+  },
+);
+
 cliTest(
   "marks Cargo coverage partial when a path dependency has a malformed version",
   async () => {
@@ -229,6 +317,51 @@ other = { git = "https://example.test/other", branch = "next" }
         message: expect.stringContaining("rev, tag"),
       },
     ]);
+  },
+);
+
+cliTest(
+  "reports optional development dependencies inherited for a target",
+  async () => {
+    const root = await createTestTempDirectory("rea-cargo-dev-");
+    const path = join(root, "Cargo.toml");
+    await writeFile(
+      path,
+      `[package]
+name = "demo"
+version = "1.0.0"
+edition = "2024"
+
+[workspace.dependencies]
+helper = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+helper = { workspace = true, optional = true }
+`,
+    );
+    const { call } = await sharedMcp();
+    const response = await call("inspect_cargo_manifest", { path });
+    expect(response.isError, JSON.stringify(response.content)).not.toBe(true);
+    const report = cargoManifestSchema.parse(
+      parseEvidence(response.structuredContent).normalized_result,
+    );
+    const pointer = "/target/cfg(windows)/dev-dependencies/helper";
+    expect(report.dependencies).toContainEqual(
+      expect.objectContaining({
+        source_pointer: pointer,
+        source: "workspace",
+        optional: true,
+        target: "cfg(windows)",
+      }),
+    );
+    expect(report.diagnostics).toMatchObject([
+      {
+        code: "invalid-dependency-declaration",
+        source_pointer: pointer,
+        message: expect.stringContaining("optional = true"),
+      },
+    ]);
+    expect(report.source_coverage.status).toBe("partial");
   },
 );
 
@@ -415,7 +548,7 @@ cliTest(
   async () => {
     const root = await createTestTempDirectory("rea-cargo-budgets-");
     const path = join(root, "Cargo.toml");
-    const text = `[package]\nname = "demo"\nversion = "0.1.0"\n`;
+    const text = `[workspace]\nresolver = "3"\n`;
     await writeFile(path, text);
     const fileBytes = Buffer.byteLength(text);
     const { call } = await connectLocalToolsMcp({
@@ -472,13 +605,17 @@ cliTest(
     const recovered = await call("inspect_cargo_manifest", {
       path,
       max_file_bytes: fileBytes,
-      max_fact_bytes: 4096,
+      max_fact_bytes: 2,
     });
     expect(recovered.isError, JSON.stringify(recovered.content)).not.toBe(true);
-    expect(parseEvidence(recovered.structuredContent).parameters).toEqual({
+    const evidence = parseEvidence(recovered.structuredContent);
+    expect(evidence.normalized_result).toMatchObject({
+      workspace: { resolver: "3" },
+    });
+    expect(evidence.parameters).toEqual({
       path,
       max_file_bytes: fileBytes,
-      max_fact_bytes: 4096,
+      max_fact_bytes: 2,
     });
 
     const defaulted = await call("inspect_cargo_manifest", { path });

@@ -14,7 +14,7 @@ import {
 } from "./appTaskDraftAttributeText.js";
 import { draftCounts } from "./appTaskDraftCounts.js";
 import { nestedRecordChecks } from "./appTaskDraftNested.js";
-import type { generatedValue } from "./appTaskDraftJson.js";
+import { type generatedValue, jsonRemovals } from "./appTaskDraftJson.js";
 import {
   generatedReferenceNotes,
   type FileNote,
@@ -46,6 +46,8 @@ import {
 import { isXmlElement, locatePointer, resolvePointer } from "./viewPointer.js";
 import {
   ARCHIVE,
+  checkEntryFormat,
+  completeJsonEntry,
   referenceRoots,
   valueFormat,
   type CheckTree,
@@ -438,8 +440,21 @@ const collectChecks = (
       equals(collected, pointer, resolveEndValue(tree, ends, "final", pointer));
       if (context.noise(pointer) === undefined) renamedFrom(collected, pointer);
     }
-  for (const pointer of change.removed.filter((at) => !runs(at, ends.baseline)))
-    removedCheck(collected, pointer);
+  const removed = change.removed.filter((at) => !runs(at, ends.baseline));
+  const readableJson = (view: JsonValue, list: string) =>
+    completeJsonEntry(view, list) && named(collected, view, list);
+  const removals =
+    tree === ARCHIVE
+      ? jsonRemovals(
+          context.file,
+          ends,
+          removed,
+          (list) =>
+            readableJson(ends.baseline, list) && readableJson(ends.final, list),
+        )
+      : { checks: [], remaining: removed };
+  take(collected, "values", removals.checks);
+  for (const pointer of removals.remaining) removedCheck(collected, pointer);
   return { ...collected, runs };
 };
 
@@ -586,11 +601,12 @@ const namedDraftWithin = (
         .slice(0, MAX_GUARDS)
         .concat(counts.guards)
     : [];
+  const forEntry = (check: Suggestion) => checkEntryFormat(ends.final, check);
   return {
-    suggested,
+    suggested: tree === ARCHIVE ? suggested.map(forEntry) : suggested,
     values,
     valuesCut: cut,
-    guards,
+    guards: tree === ARCHIVE ? guards.map(forEntry) : guards,
     notes: generatedReferenceNotes(file, innermost(generatedReferences)),
     facts: factsOf(checks, texts, {
       listed,

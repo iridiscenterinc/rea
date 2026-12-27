@@ -543,10 +543,14 @@ reads as UTF-16BE one byte later.
 past EOF fail. A string that touches a window edge which is not a file edge
 carries `window_edge` (`start`, `end` or `both`) because it may continue
 outside the window. This includes a window edge that splits a UTF-8 character
-or a UTF-16 code unit next to the string. A `value` keeps at most 256 characters and then carries
-`value_truncated: true`; its `offset`, `byte_length` and `length` still cover
-the whole string. SHA-256 always covers the whole file. File identity, size and
-timestamps are checked across the read.
+or a UTF-16 code unit next to the string. A split UTF-16 unit counts only
+when the visible byte permits a printable Latin-1 character. A visible high
+byte must be zero. A visible low byte must be printable.
+
+A `value` keeps at most 256 characters and then carries `value_truncated: true`.
+Its `offset`, `byte_length` and `length` still cover the whole string. SHA-256
+always covers the whole file. File identity, size and timestamps are checked
+across the read.
 
 A window may retain at most 32,768 strings. A larger one fails with a capacity
 error whose `details.limit` names `length` and gives a known fitting window
@@ -703,7 +707,9 @@ A PE export directory `Size` below its 40-byte table is read at its RVA and
 reported in `header_anomalies`; `Size` still bounds forwarder strings. See
 [PE header admission](#pe-header-admission).
 PE export tables and strings use file-backed headers and declared section
-content. A name's terminating NUL must also fit within those mapped bytes.
+content. A nonempty address, name pointer or name ordinal table with a zero
+RVA makes the directory malformed. Empty tables can have zero RVAs.
+A name's terminating NUL must also fit within those mapped bytes.
 PE export names are bounded null-terminated byte strings and may continue
 across adjacent file-backed section mappings when the virtual bytes are
 unambiguous. Gaps, zero-fill and conflicting mappings remain unreadable names.

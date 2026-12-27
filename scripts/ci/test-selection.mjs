@@ -221,6 +221,10 @@ const EXPLICIT_TEST_OWNERS = [
     "tests/acceptance/targetFailureConformance.test.ts",
   ],
   [
+    "src/artifacts/KubernetesAuditLogArtifactReader.ts",
+    "tests/acceptance/kubernetesAuditLogCli.test.ts",
+  ],
+  [
     "src/domain/firmware/devicetreeParser.ts",
     "tests/acceptance/devicetreeCli.test.ts",
   ],
@@ -236,6 +240,14 @@ const EXPLICIT_TEST_OWNERS = [
     "src/domain/managed/managedMemberPointers.ts",
     "src/dotnet/ManagedMemberPointers.test.ts",
   ],
+  ...[
+    "tests/acceptance/arArchiveExtraction.test.ts",
+    "tests/boundary/filesystem/arArchiveExtraction.test.ts",
+  ].map((owner) => ["src/artifacts/ArArtifactReader.ts", owner]),
+  ...[
+    "tests/acceptance/vsixPackageCli.test.ts",
+    "tests/boundary/mcp/vsixPackageMcp.test.ts",
+  ].map((owner) => ["src/vsix/VsixPackageParser.ts", owner]),
   ...[
     "tests/acceptance/tarArchiveCli.test.ts",
     "tests/boundary/mcp/tarArchiveMcp.test.ts",
@@ -260,6 +272,7 @@ const EXPLICIT_TEST_OWNERS = [
     "tests/acceptance/artifactZipOptionalZip64.test.ts",
     "tests/boundary/filesystem/artifactZipIntegrity.test.ts",
     "tests/boundary/filesystem/zip64LeadingBytes.test.ts",
+    "tests/boundary/filesystem/zipArchiveContents.test.ts",
     "tests/boundary/providers/desktopEmptyZip.test.ts",
     "tests/boundary/providers/desktopZipComments.test.ts",
     "tests/boundary/providers/desktopZipPython.test.ts",

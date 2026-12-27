@@ -45,9 +45,9 @@ import {
 } from "../application/ApplicationToolExecutions.js";
 import {
   projectAndroidApplicationEvidence,
-  projectAppleApplicationEvidence,
   projectHarmonyApplicationEvidence,
 } from "../application/InventoryProjectionEvidence.js";
+import { projectAppleApplicationEvidence } from "../application/apple/AppleApplicationGraph.js";
 import { inspectApiContractEvidence } from "../application/apiContract/ApiContractService.js";
 import type { EvidenceWorkflowExecution } from "../application/investigation/EvidenceWorkflowExecution.js";
 import { traceApplicationFeatureEvidence } from "../application/javascript/JavaScriptApplicationWorkflowService.js";
@@ -234,7 +234,7 @@ export const bindSessionDerivedTools = ({
         signal,
       );
       return sources.ok
-        ? artifactFamilyClusteringExecution(sources.value)
+        ? artifactFamilyClusteringExecution(sources.value, signal)
         : sources;
     },
   },
@@ -442,7 +442,10 @@ export const bindApplicationWorkflowTools = (
       admission: "sdk",
       workflow: async (input, { signal }) =>
         settledResult(
-          projectAppleApplicationEvidence(input, evidenceById, { signal }),
+          await projectAppleApplicationEvidence(input, evidenceById, {
+            signal,
+            resources,
+          }),
         ),
     },
     project_harmony_application_graph: {
