@@ -20,7 +20,7 @@ export interface ChangePlanRepository {
   readonly readFile: (revision: string, path: string) => string;
   readonly listFiles: (
     revision: string,
-    directories: readonly string[],
+    paths: readonly string[],
   ) => readonly string[];
   readonly readFiles: (
     revision: string,
@@ -42,6 +42,7 @@ export type ChangePlan = Readonly<Record<string, unknown>> & {
   readonly testSelection: TestSelectionPlan;
   readonly advertisedSchemaChecks: boolean;
   readonly appleTestFiles: readonly string[];
+  readonly selectApplePackagedTests: boolean;
   readonly appleSuites: readonly ("tests" | "formats" | "selected")[];
   readonly windowsTestFiles: readonly string[];
   readonly windowsSuites: readonly (
