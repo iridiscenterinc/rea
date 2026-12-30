@@ -943,6 +943,44 @@ const delimitedPage = ({
   return undefined;
 };
 
+const isScopeWideSearchTable = (
+  operation: unknown,
+  path: readonly string[],
+) => {
+  if (path.length !== 3 || path[1] !== "searched") return false;
+  const key = path[2];
+  return (
+    (operation === "search_bytes" &&
+      (key === "skipped_uninitialized" ||
+        key === "skipped_not_loaded" ||
+        key === "skipped_overlays")) ||
+    (operation === "search_instructions" &&
+      (key === "ranges" || key === "skipped"))
+  );
+};
+
+const unpagedTableMetadata = ({ ancestors, path }: DelimitedRowsSelection) => {
+  if (path[0] !== "normalized_result") return undefined;
+  const operation = ancestors[0]?.operation;
+  const table = path[1];
+  if (path.length !== 2)
+    return isScopeWideSearchTable(operation, path) ? {} : undefined;
+  if (
+    operation === "inspect_asset_catalog" &&
+    (table === "catalogs" || table === "resource_key_matches")
+  )
+    return {};
+  if (
+    operation !== "trace_native_values" ||
+    (table !== "procedures" && table !== "unknowns")
+  )
+    return undefined;
+  const trace = ancestors[1];
+  const traversal = trace?.traversal;
+  if (isRecord(traversal) && traversal.status === "complete") return {};
+  return trace?.truncated === true ? { truncated: true } : {};
+};
+
 const delimitedMetadata = (
   selection: DelimitedRowsSelection,
   format: "csv" | "tsv",
@@ -968,12 +1006,7 @@ const delimitedMetadata = (
         return value === undefined ? [] : [[key, value]];
       }),
     );
-  const unpagedCatalogTable =
-    ancestors[0]?.operation === "inspect_asset_catalog" &&
-    path.length === 2 &&
-    path[0] === "normalized_result" &&
-    (path[1] === "catalogs" || path[1] === "resource_key_matches");
-  const pagination = {
+  const pagination = unpagedTableMetadata(selection) ?? {
     ...projectOwnFields([
       "offset",
       "limit",
@@ -1006,7 +1039,7 @@ const delimitedMetadata = (
       "parent_digest",
       "inventory_evidence_ids",
     ]),
-    pagination: unpagedCatalogTable ? {} : pagination,
+    pagination,
   };
 };
 
